@@ -41,19 +41,69 @@ jobs:
           AGGREGATE_TEST_RESULTS: 'true'
 
   # pulse-top is a pure log consumer (no ROS dep), so its suite runs on a stock python.
+  # Three Textual sets (issue #71): the newest, the declared floor, and what installs over
+  # Ubuntu 24.04's own python3-pygments 2.17.2 / python3-rich 13.7.1 without replacing them.
   pulse-top:
-    name: pulse-top (pytest)
-    runs-on: ubuntu-22.04
+    name: pulse-top (pytest, ${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: textual latest
+            os: ubuntu-22.04
+            python: '3.10'
+            pins: ''
+          - name: textual floor
+            os: ubuntu-22.04
+            python: '3.10'
+            pins: 'textual==2.0.0'
+          - name: noble system pygments/rich
+            os: ubuntu-24.04
+            python: '3.12'
+            pins: "pygments==2.17.2 rich==13.7.1 'textual<4.1'"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: ${{ matrix.python }}
       - name: Install + test
         run: |
           cd tools/pulse-top
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" ${{ matrix.pins }}
+          python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('textual', 'rich', 'pygments')})"
           python -m pytest tests/ -q
+
+  # The example alerting rules (examples/prometheus): syntax, then unit tests on synthetic
+  # series. promtool is a static binary from the official release, checked against its
+  # sha256sums.txt; same version as the Prometheus in examples/grafana/docker-compose.yml.
+  prometheus-rules:
+    name: prometheus rules (promtool)
+    runs-on: ubuntu-latest
+    env:
+      PROM_VERSION: 3.5.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install promtool
+        run: |
+          dir="prometheus-${PROM_VERSION}.linux-amd64"
+          base="https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}"
+          curl -fsSLO "$base/$dir.tar.gz"
+          curl -fsSL "$base/sha256sums.txt" | grep " $dir.tar.gz\$" | sha256sum -c -
+          tar -xzf "$dir.tar.gz" "$dir/promtool"
+          sudo install "$dir/promtool" /usr/local/bin/promtool
+          promtool --version
+      - name: Check and test the rules
+        run: |
+          promtool check rules examples/prometheus/ros2_pulse_alerts.yml
+          promtool test rules examples/prometheus/ros2_pulse_alerts_test.yml
+      - name: Check the compose example's Prometheus config
+        run: |
+          # with the rules where docker-compose.yml mounts them: Prometheus itself loads a
+          # rule_files glob that matches nothing without an error
+          d="$(mktemp -d)"
+          cp examples/grafana/prometheus.yml examples/prometheus/ros2_pulse_alerts.yml "$d"/
+          promtool check config "$d/prometheus.yml"
 
   # Standalone (no-ROS) lanes on a plain ubuntu image: the pure-C++ core + the gtest suite,
   # built via -DROS2_PULSE_STANDALONE=ON (find_package(GTest)/Threads, no ament). One plain
