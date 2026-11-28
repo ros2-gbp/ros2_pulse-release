@@ -1,3 +1,26 @@
+## ros2_pulse (kilted) - 0.9.0-1
+
+The packages in the `ros2_pulse` repository were released into the `kilted` distro by running `/home/tanay/.local/bin/bloom-release --rosdistro kilted --track kilted ros2_pulse -y --no-web --no-pull-request --override-release-repository-url https://github.com/ros2-gbp/ros2_pulse-release.git --override-release-repository-push-url https://github.com/ros2-gbp/ros2_pulse-release.git` on `Sat, 28 Nov 2026 15:25:46 -0000`
+
+The `ros2_pulse` package was released.
+
+Version of package(s) in repository `ros2_pulse`:
+
+- upstream repository: https://github.com/TanayK07/ros2_pulse.git
+- release repository: https://github.com/TanayK07/ros2_pulse-release.git
+- rosdistro version: `0.7.0-1`
+- old version: `0.7.0-1`
+- new version: `0.9.0-1`
+
+Versions of tools used:
+
+- bloom version: `0.14.4`
+- catkin_pkg version: `1.1.0`
+- rosdep version: `0.26.0`
+- rosdistro version: `1.0.1`
+- vcstools version: `0.1.42`
+
+
 ## ros2_pulse (jazzy) - 0.9.0-1
 
 The packages in the `ros2_pulse` repository were released into the `jazzy` distro by running `/home/tanay/.local/bin/bloom-release --rosdistro jazzy --track jazzy ros2_pulse -y --no-web --no-pull-request --override-release-repository-url https://github.com/ros2-gbp/ros2_pulse-release.git --override-release-repository-push-url https://github.com/ros2-gbp/ros2_pulse-release.git` on `Sat, 28 Nov 2026 15:24:54 -0000`
