@@ -11,7 +11,8 @@ What a scrape shows is each process's LATEST window. The probe omits a silent to
 from a window and an absent key means "not measured", so both become an absent
 series here, never a 0 sample. A process that stops flushing keeps only its
 process-level series (age, counters) until it is forgotten, so a dead publisher's
-last rate is never scraped as if it were current.
+last rate is never scraped as if it were current. A jsonl exit window forgets it at
+once, and a log left idle by an earlier run is not read as a live process.
 """
 
 from __future__ import annotations
@@ -35,14 +36,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .model import LAG_TOL_DEFAULT, LAG_WINDOWS_DEFAULT, LogParser, StatsState, Window
 from .reader import MultiFollower, default_log_path
 
-DEFAULT_PORT = 9464
+# The Prometheus default-port list (github.com/prometheus/prometheus/wiki/Default-port-allocations)
+# gives 9464 to the OpenTelemetry Node.js exporter. 9100-9999 is full, so this is the next
+# free port in the 10000+ block that continues it.
+DEFAULT_PORT = 10061
 DEFAULT_OTLP_INTERVAL_S = 15.0
 # A process whose last window is older than this (exporter clock) is forgotten
 # entirely, so a stack restarted every few minutes does not grow the scrape forever.
+# A slow window gets four of its periods, so ROS2PulseProcessStale (three periods) can
+# fire before the series goes (pulse_bridge's /diagnostics forgets at the same 300 s).
 FORGET_S = 300.0
 PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 _PID = re.compile(r"topic_freq\.(\d+)\.log")
+
+
+def forget_after_s(window_s: float) -> float:
+    return max(FORGET_S, 4.0 * window_s)
 
 
 def pid_label(path: str) -> str:
@@ -72,46 +82,51 @@ def _metrics() -> dict[str, Metric]:
     ms = [
         Metric("ros2_pulse_topic_publish_rate_hertz", "gauge",
                "Publish rate in the process's latest window, per path (inter or intra process).",
-               "Hz", ("pid", "topic", "path")),
+               "Hz", ("pid", "domain_id", "topic", "path")),
         Metric("ros2_pulse_topic_receive_rate_hertz", "gauge",
                "Subscription callback rate in the process's latest window, per path "
-               "(inter or intra process).", "Hz", ("pid", "topic", "path")),
+               "(inter or intra process).", "Hz", ("pid", "domain_id", "topic", "path")),
         Metric("ros2_pulse_topic_max_gap_seconds", "gauge",
                "Largest inter-arrival gap in the latest window (only with ROS_TOPIC_STATS_JITTER).",
-               "s", ("pid", "topic", "side")),
+               "s", ("pid", "domain_id", "topic", "side")),
         Metric("ros2_pulse_topic_loaned_rate_hertz", "gauge",
                "Middleware-loaned share of the publish or receive rate in the latest window "
                "(a subset of the total; absent when no loan happened).",
-               "Hz", ("pid", "topic", "side")),
+               "Hz", ("pid", "domain_id", "topic", "side")),
         Metric("ros2_pulse_topic_recv_lag_deficit_ratio", "gauge",
                "Active recv_lag: (pub - recv) / pub while callbacks sit under the publish rate.",
-               "1", ("pid", "topic")),
+               "1", ("pid", "domain_id", "topic")),
         Metric("ros2_pulse_warn_active", "gauge",
-               "1 for each warn in the process's latest window "
+               "1 for each kind and topic or node warned in the process's latest window "
                "(topic_rate, topic_gap, node_missing, recv_lag).",
-               "1", ("pid", "kind", "topic", "node")),
+               "1", ("pid", "domain_id", "kind", "topic", "node")),
         Metric("ros2_pulse_node_up", "gauge",
                "1 if the node is in the process's latest window, 0 if the probe reports it missing.",
-               "1", ("pid", "node")),
+               "1", ("pid", "domain_id", "node")),
         Metric("ros2_pulse_node_last_seen_age_seconds", "gauge",
                "Seconds since the exporter last read a window listing the node.", "s", ("node",)),
         Metric("ros2_pulse_process_window_seconds", "gauge",
                "Window period of the process's latest window (ROS_TOPIC_STATISTICS_PUBLISH_PERIOD).",
-               "s", ("pid",)),
+               "s", ("pid", "domain_id")),
         Metric("ros2_pulse_process_last_window_age_seconds", "gauge",
                "Seconds since the exporter last read a window from the process's log.",
-               "s", ("pid",)),
+               "s", ("pid", "domain_id")),
         Metric("ros2_pulse_process_last_window_timestamp_seconds", "gauge",
-               "Probe timestamp of the process's latest window, Unix seconds.", "s", ("pid",)),
+               "Probe timestamp of the process's latest window, Unix seconds.", "s",
+               ("pid", "domain_id")),
         Metric("ros2_pulse_windows_total", "counter",
-               "Probe windows read from the process's log.", "1", ("pid",)),
+               "Probe windows read from the process's log.", "1", ("pid", "domain_id")),
         Metric("ros2_pulse_warns_total", "counter",
-               "Probe warns read, per kind.", "1", ("pid", "kind")),
+               "Probe warns read, per kind.", "1", ("pid", "domain_id", "kind")),
         Metric("ros2_pulse_lines_skipped_total", "counter",
                "Log lines that were not probe output in either format (truncated, foreign).",
                "1"),
     ]
     return {m.name: m for m in ms}
+
+
+def _domain_label(w: Window) -> str | None:
+    return None if w.domain_id is None else str(w.domain_id)
 
 
 @dataclass
@@ -129,19 +144,27 @@ class Exporter:
     `clock` is monotonic seconds (injectable for tests). Ages are measured on the
     exporter's clock, when a window was READ, not from the probe's ts_ns: the two
     may sit on different machines, and a replayed log must not read as hours stale.
+    With `skip_idle`, a log whose mtime is older than the forget horizon is not
+    news: the follower replays every matching file on attach, and the probe never
+    deletes its log, so $TMPDIR holds one per process of every earlier run.
     """
 
     def __init__(self, poll_s: float = 1.0, lag_tol: float = LAG_TOL_DEFAULT,
-                 lag_windows: int = LAG_WINDOWS_DEFAULT, clock=time.monotonic):
+                 lag_windows: int = LAG_WINDOWS_DEFAULT, clock=time.monotonic,
+                 skip_idle: bool = False):
         self.poll_s = poll_s
         self._clock = clock
+        self._skip_idle = skip_idle
         self._procs: dict[str, _Proc] = {}
         self._node_seen: dict[str, float] = {}
         self._skipped = 0
         self._parsers: dict[str, LogParser] = {}
         # pulse-top's model, reused for the one derived signal (recv_lag), which
-        # needs the publisher's and the subscriber's windows side by side.
-        self._state = StatsState(history=1, lag_tol=lag_tol, lag_windows=lag_windows)
+        # needs the publisher's and the subscriber's windows side by side. One per DDS
+        # domain: a /scan publisher in domain 7 says nothing about a /scan subscriber in
+        # domain 0. Windows with no domain_id (older probes) share the None one.
+        self._lag_tol, self._lag_windows = lag_tol, lag_windows
+        self._states: dict[int | None, StatsState] = {}
 
     def ingest(self, path: str, line: str) -> None:
         """One log line from `path`. Text and jsonl are both read (issue #58); a text
@@ -158,7 +181,14 @@ class Exporter:
     def _ingest_window(self, path: str, window: Window) -> None:
         now = self._clock()
         proc = self._procs.get(path)
+        if proc is not None and window.partial:
+            # A partial window after another window is the probe's atexit flush: a clean
+            # exit, not a stale process. pulse_bridge's /diagnostics drops it the same way.
+            self._forget(path)
+            return
         if proc is None:
+            if self._skip_idle and self._idle_s(path) > forget_after_s(window.window_s):
+                return
             proc = self._procs[path] = _Proc(pid_label(path), window, now)
         proc.window, proc.read_at = window, now
         proc.windows_total += 1
@@ -167,7 +197,23 @@ class Exporter:
             self._node_seen[n] = now
         # A copy: the model merges later windows' sides INTO the TopicWindow it first
         # retained, which would leak one process's receive side into another's series.
-        self._state.apply(copy.deepcopy(window), source=path)
+        state = self._states.get(window.domain_id)
+        if state is None:
+            state = self._states[window.domain_id] = StatsState(
+                history=1, lag_tol=self._lag_tol, lag_windows=self._lag_windows)
+        state.apply(copy.deepcopy(window), source=path)
+
+    @staticmethod
+    def _idle_s(path: str) -> float:
+        """Wall seconds since the log was last written, as pulse_bridge's diagnostics age it."""
+        try:
+            return time.time() - os.path.getmtime(path)
+        except OSError:
+            return 0.0
+
+    def _forget(self, path: str) -> None:
+        del self._procs[path]
+        self._parsers.pop(path, None)
 
     def _live(self, proc: _Proc, now: float) -> bool:
         """Latest window still current: two of its periods plus one poll of slack,
@@ -176,9 +222,9 @@ class Exporter:
 
     def collect(self) -> list[Metric]:
         now = self._clock()
-        for path in [p for p, pr in self._procs.items() if now - pr.read_at > FORGET_S]:
-            del self._procs[path]
-            self._parsers.pop(path, None)
+        for path in [p for p, pr in self._procs.items()
+                     if now - pr.read_at > forget_after_s(pr.window.window_s)]:
+            self._forget(path)
         for n in [n for n, t in self._node_seen.items() if now - t > FORGET_S]:
             del self._node_seen[n]
 
@@ -189,13 +235,17 @@ class Exporter:
         node_up = m["ros2_pulse_node_up"]
         live: dict[str, _Proc] = {}
         for path, pr in self._procs.items():
-            pid, w = pr.pid, pr.window
-            m["ros2_pulse_process_window_seconds"].add(w.window_s, pid)
-            m["ros2_pulse_process_last_window_age_seconds"].add(now - pr.read_at, pid)
-            m["ros2_pulse_process_last_window_timestamp_seconds"].add(w.ts_ns / 1e9, pid)
-            m["ros2_pulse_windows_total"].add(pr.windows_total, pid)
+            # Every per-process series carries the process's domain next to its pid, so any
+            # existing on()/ignoring() match between them still pairs. No domain_id in the
+            # log means no label, the exact pre-domain series.
+            w = pr.window
+            ident = (pr.pid, _domain_label(w))
+            m["ros2_pulse_process_window_seconds"].add(w.window_s, *ident)
+            m["ros2_pulse_process_last_window_age_seconds"].add(now - pr.read_at, *ident)
+            m["ros2_pulse_process_last_window_timestamp_seconds"].add(w.ts_ns / 1e9, *ident)
+            m["ros2_pulse_windows_total"].add(pr.windows_total, *ident)
             for kind, n in pr.warns_total.items():
-                m["ros2_pulse_warns_total"].add(n, pid, kind)
+                m["ros2_pulse_warns_total"].add(n, *ident, kind)
             if not self._live(pr, now):
                 continue
             live[path] = pr
@@ -205,27 +255,39 @@ class Exporter:
                                           (recv, "recv_intra_hz", "intra")):
                     v = getattr(t, attr)
                     if v is not None:
-                        metric.add(v, pid, t.topic, lab)
+                        metric.add(v, *ident, t.topic, lab)
                 for attr, side in (("pub_max_dt_ms", "pub"), ("recv_max_dt_ms", "recv")):
                     v = getattr(t, attr)
                     if v is not None:
-                        gap.add(v / 1000.0, pid, t.topic, side)
+                        gap.add(v / 1000.0, *ident, t.topic, side)
                 for attr, side in (("pub_loaned_hz", "pub"), ("recv_loaned_hz", "recv")):
                     v = getattr(t, attr)
                     if v is not None:
-                        loaned.add(v, pid, t.topic, side)
+                        loaned.add(v, *ident, t.topic, side)
             for x in w.warns:
-                warn.add(1, pid, x.kind, x.topic, x.node)
+                warn.add(1, *ident, x.kind, x.topic, x.node)
             for n in w.nodes:
-                node_up.add(1, pid, n)
+                node_up.add(1, *ident, n)
             for x in w.warns:
                 if x.kind == "node_missing" and x.node and x.node not in w.nodes:
-                    node_up.add(0, pid, x.node)
-        for x in self._state.warns:
-            if x.kind == "recv_lag" and x.source in live and x.deficit is not None:
-                pid = live[x.source].pid
-                m["ros2_pulse_topic_recv_lag_deficit_ratio"].add(x.deficit, pid, x.topic)
-                warn.add(1, pid, x.kind, x.topic, None)
+                    node_up.add(0, *ident, x.node)
+        for dom, state in self._states.items():
+            for x in state.warns:
+                sub = live.get(x.source)
+                # Only from the state of the subscriber's current domain: a log shared by
+                # processes in two domains has a tracker in each, and one series per label set.
+                if (x.kind != "recv_lag" or sub is None or x.deficit is None
+                        or sub.window.domain_id != dom):
+                    continue
+                ident = (sub.pid, _domain_label(sub.window))
+                m["ros2_pulse_topic_recv_lag_deficit_ratio"].add(x.deficit, *ident, x.topic)
+                warn.add(1, *ident, x.kind, x.topic, None)
+        # The probe's warn record carries no side or transport, so a spec with a pub and a recv
+        # rule (or an inter and an intra one) on one topic can warn twice in one window with the
+        # same labels, and so can a node listed twice in the spec. Prometheus rejects a scrape
+        # that repeats a series, so each label set is one sample.
+        for metric in (warn, node_up):
+            metric.samples = list(dict.fromkeys(metric.samples))
         for n, t in self._node_seen.items():
             m["ros2_pulse_node_last_seen_age_seconds"].add(now - t, n)
         m["ros2_pulse_lines_skipped_total"].add(self._skipped)
@@ -418,7 +480,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     follower = MultiFollower(path)
-    exporter = Exporter(poll_s=args.poll, lag_tol=args.lag_tol, lag_windows=args.lag_windows)
+    # --once prints whatever the log holds, however old.
+    exporter = Exporter(poll_s=args.poll, lag_tol=args.lag_tol, lag_windows=args.lag_windows,
+                        skip_idle=not args.once)
     lock = threading.Lock()
 
     def poll() -> None:
