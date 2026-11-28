@@ -6,6 +6,8 @@ binaries, with no rebuild, no privileges and no network traffic. The counting ho
 under a nanosecond per message; the whole probe costs about 2 % of workload CPU on a harsh
 4,900 msg/s stress and less on real graphs.
 
+Linux only: the probe is an `LD_PRELOAD` shim, tested on glibc. macOS and Windows are not supported.
+
 [![CI](https://github.com/TanayK07/ros2_pulse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TanayK07/ros2_pulse/actions/workflows/ci.yml)
 [![ROS 2](https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy%20%7C%20Kilted-blue)](https://docs.ros.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green)](LICENSE)
@@ -13,7 +15,7 @@ under a nanosecond per message; the whole probe costs about 2 % of workload CPU 
 
 ![pulse-top: live terminal dashboard over the probe's jsonl log, catching a /scan stall and a /cmd_vel rate sag as they happen](docs/assets/pulse-top-demo.gif)
 
-*`pulse-top --demo`: the probe's log, live. Sparklines per topic, intra-process rates, structured warnings with ages. Install: `pip3 install ros2-pulse-top` ([details](tools/pulse-top/)).*
+*`pulse-top --demo`: the probe's log, live. Sparklines per topic, intra-process rates, structured warnings with ages. Install: `pipx install ros2-pulse-top` ([details](tools/pulse-top/#install)).*
 
 [![40-second launch video: the cost of ros2 topic hz and echo, the one-line probe, pulse-top catching a stall, the measured numbers](docs/assets/launch-video-poster.jpg)](https://www.youtube.com/watch?v=kxVW-43J12M)
 
@@ -58,7 +60,7 @@ Hz to a small rolling file.
 ## What you get
 
 ```
-# ts_ns=1782887153899445923 window_s=5.000
+# ts_ns=1782887153899445923 window_s=5.000 domain_id=0
 TOPIC /scan 20.000000                      # publish-side, inter-process
 PUB   /points inter=0.000000 intra=30.000000   # publish-side incl. intra (Iron+)
 RECV  /scan inter=20.000000 intra=0.000000 # receive-side, BOTH transports
@@ -146,8 +148,11 @@ cd ~/ros2_ws && colcon build --packages-select ros2_pulse && source install/setu
 The [`pulse-top`](tools/pulse-top/) dashboard installs separately, no ROS environment needed:
 
 ```bash
-pip3 install ros2-pulse-top
+sudo apt install pipx && pipx ensurepath   # once
+pipx install ros2-pulse-top
 ```
+
+Or `uv tool install ros2-pulse-top`. Containers and the system-pip route: [pulse-top install](tools/pulse-top/#install).
 
 Requires ROS 2 Humble, Jazzy or Kilted (all three are CI-tested on stock `ros:<distro>` images,
 see [Compatibility](#compatibility)) and a `libtracetools.so` with instrumentation compiled in,
@@ -192,7 +197,7 @@ JSON object on one line, `\n`-terminated, UTF-8 ([jsonlines.org](https://jsonlin
 format; only the encoding changes.
 
 ```json
-{"ts_ns":"1782887153899445923","window_s":5.000,"topics":[{"topic":"/scan","pub_inter_hz":20.000000,"pub_intra_hz":0.000000,"recv_inter_hz":20.000000,"recv_intra_hz":0.000000,"recv_endpoint_seen":true,"recv_max_dt_ms":21.284}],"nodes":["/perception"],"warns":[{"kind":"topic_rate","topic":"/scan","hz":1.200000,"min_hz":18,"max_hz":22}]}
+{"ts_ns":"1782887153899445923","window_s":5.000,"domain_id":0,"topics":[{"topic":"/scan","pub_inter_hz":20.000000,"pub_intra_hz":0.000000,"recv_inter_hz":20.000000,"recv_intra_hz":0.000000,"recv_endpoint_seen":true,"recv_max_dt_ms":21.284}],"nodes":["/perception"],"warns":[{"kind":"topic_rate","topic":"/scan","hz":1.200000,"min_hz":18,"max_hz":22}]}
 ```
 
 Schema rules, pinned by golden-byte unit tests:
@@ -219,6 +224,13 @@ Schema rules, pinned by golden-byte unit tests:
 - `topics`, `nodes` and `warns` are always present (empty arrays when empty), so `.warns[]`
   needs no null guards. Probe 0.7 adds `endpoints` (also always present in probe output, see
   [below](#per-node-per-endpoint-breakdown)); a record without it comes from an older probe.
+- `domain_id` is the process's DDS domain, a JSON number (`domain_id=` at the end of the text
+  header). It is the domain rmw joined, read with `rcl_context_get_domain_id()` when `rcl_init`
+  runs, so an init-options override (`rclcpp::InitOptions::set_domain_id()`,
+  `rclpy.init(domain_id=...)`) wins over `ROS_DOMAIN_ID`. Before the first `rcl_init`, or if
+  that rcl call is unavailable, the probe falls back to `ROS_DOMAIN_ID` (unset or empty is 0;
+  anything but a plain decimal integer gives no field). A process whose contexts are in
+  different domains (a domain bridge) carries no `domain_id`; neither do older probes.
 - `"partial":true` marks the probe's first window after attach and the one written at exit,
   the two it never judges alerts on: the first one's rates are diluted by the time before
   traffic started, the exit one is cut short. Absent on every other window (and in older
@@ -464,8 +476,8 @@ the logs is reported too, as `OK` with its `hz`.
 
 ### Prometheus, OTLP and Grafana (`pulse-export`)
 
-`pulse-export` ships with pulse-top (`pip3 install ros2-pulse-top`) and serves the probe's logs
-(text or jsonl) as Prometheus metrics on `:9464/metrics` (per-topic publish and callback rates, gaps,
+`pulse-export` ships with pulse-top (`pipx install ros2-pulse-top`) and serves the probe's logs
+(text or jsonl) as Prometheus metrics on `:10061/metrics` (per-topic publish and callback rates, gaps,
 `recv_lag`, warns, node liveness, per-process window age), optionally pushing the same series
 over OTLP/HTTP (`--otlp http://collector:4318`). Standard library only, no ROS dependency, no
 graph presence. To see a probed robot on a Grafana dashboard:
@@ -474,7 +486,8 @@ graph presence. To see a probed robot on a Grafana dashboard:
 docker compose -f examples/grafana/docker-compose.yml up --build   # then open http://localhost:3000
 ```
 
-Metric names, labels and staleness rules: [docs/EXPORT.md](docs/EXPORT.md).
+Metric names, labels and staleness rules: [docs/EXPORT.md](docs/EXPORT.md). Prometheus alerting
+rules, with promtool unit tests: [examples/prometheus/](examples/prometheus/ros2_pulse_alerts.yml).
 
 ### Expected-rate alerting
 
@@ -600,6 +613,9 @@ are in [`test/orin/RESULTS.md`](test/orin/RESULTS.md).
 
 ## Limitations
 
+- Linux only. The probe is injected with `LD_PRELOAD` and finds the real functions with
+  `dlsym(RTLD_NEXT)`, and CI runs it only on Ubuntu with glibc. macOS and Windows are not
+  supported, and other C libraries such as musl are untested.
 - On ROS 2 Humble there is no intra-process publish tracepoint, so intra rate is measured
   receive-side (per subscription), which is usually the signal you want. On Iron and newer the
   probe also hooks `rclcpp_intra_publish` and emits an additive `PUB` line with publish-side
@@ -686,6 +702,25 @@ be DDS:Cyclone:rt/chatter_fixed` in the per-process `Tracing shm` logs), and the
 Cyclone (stock images ship no scriptable iceoryx introspection), so that residual is stated
 rather than papered over. The claim under test, that the probe's numbers are transport
 independent, holds either way.
+
+## Used with
+
+- [ros2_data_collection](https://github.com/Minipada/ros2_data_collection): the `TopicStatistics`
+  measurement turns the `MetricsMessage`s `pulse_bridge` publishes on `/statistics` into records
+  ([#564](https://github.com/Minipada/ros2_data_collection/pull/564)), with an e2e CI job that runs
+  a preloaded publisher.
+- [ros2-kubernetes-lab](https://github.com/MSKazemi/ros2-kubernetes-lab): an opt-in telemetry
+  pilot in the jazzy image, the probe preloaded and `pulse-export` beside it as a sidecar
+  ([#115](https://github.com/MSKazemi/ros2-kubernetes-lab/pull/115)). Across pods the receive
+  side needs a discovery mechanism such as a discovery server.
+- [rosnav](https://github.com/darshmenon/rosnav): `fleet_health.py` reads per-robot rates from
+  the probe's jsonl logs instead of subscribing to every robot's odom and scan, and falls back to
+  its own subscriptions when ros2_pulse isn't installed
+  ([f59f290](https://github.com/darshmenon/rosnav/commit/f59f29049b53588b6325ad2450d100f880196489)).
+  Tested on a two-robot Gazebo, Nav2 and slam_toolbox stack (37 processes), with rates matching
+  `ros2 topic hz`.
+
+Using it somewhere? Open a PR adding a line here.
 
 ## Contributing
 
