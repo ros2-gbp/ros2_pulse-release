@@ -5,7 +5,7 @@ Per-topic message rates and node liveness for a running ROS 2 system, inter-proc
 intra-process, measured inside each process on stock binaries. No rebuild, no subscriber, no
 privileges and no network traffic.
 
-This guide describes 0.7.0. Parts marked "Added in version 0.7.0" are not in the 0.6.0 binaries.
+This guide describes ros2_pulse 0.9.0 and pulse-top 0.8.0. Parts marked "Added in version 0.7.0" are not in the 0.6.0 binaries.
 
 .. image:: images/pulse-top-demo.gif
    :alt: pulse-top reading the probe's log, catching a /scan stall and a /cmd_vel rate sag
@@ -30,7 +30,7 @@ Install
 .. code-block:: bash
 
    sudo apt install ros-$ROS_DISTRO-ros2-pulse   # Humble, Jazzy, Kilted
-   pip3 install ros2-pulse-top                   # optional: pulse-top and pulse-export
+   pipx install ros2-pulse-top                   # optional: pulse-top and pulse-export
 
 Try it
 ------
