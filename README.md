@@ -48,8 +48,14 @@ nodes are alive? The existing tools each fall short of answering it.
   backend (Jazzy and newer trace out of the box).
 - CARET (Tier IV) uses the same hook layer as this probe, LD_PRELOAD over tracetools, which is
   a useful independent validation of the mechanism. It is built for deep offline latency and
-  chain analysis and needs LTTng, a forked rclcpp and Jupyter post-processing. Complementary,
-  not always-on.
+  chain analysis and needs LTTng, a source build (on Humble with forked rclcpp and ros2_tracing)
+  and Jupyter post-processing. Complementary, not always-on. Both can be preloaded together, but
+  the probe has to come first. CARET's `setenv_caret.bash` sets `LD_PRELOAD`, so source it and
+  then run
+  `export LD_PRELOAD=$(ros2 pkg prefix ros2_pulse)/lib/libros2_pulse.so:$LD_PRELOAD`. With
+  `libcaret.so` first the probe writes nothing, because CARET does not pass the node, publisher
+  and subscription init tracepoints on. [CI-tested](test/caret/test_caret_stacking.py) on Jazzy
+  under a live LTTng session.
 - eBPF uprobes need `CAP_SYS_ADMIN`, debugfs and a kernel with BTF and uprobes, which is often
   a non-starter on Jetson and other embedded targets, and they pay a kernel trap per message.
 
@@ -111,6 +117,17 @@ probe works with no tracing session and adds no DDS traffic.
   rmw fires no take tracepoint, so the probe also wraps `rcl_take_serialized_message` and counts
   a take there only when no tracepoint already did. See
   [docs/DESIGN.md](docs/DESIGN.md#serialized-takes-wrapping-rcl_take_serialized_message).
+- [agnocast](https://github.com/autowarefoundation/agnocast) zero-copy traffic never reaches
+  rcl, but libagnocast has tracepoints of its own (`ros_trace_agnocast_*`), which the probe
+  interposes the same way. agnocast messages count into the inter rates, and their share is an
+  additive `AGNOCAST <topic> pub|recv hz=` line (`pub_agnocast_hz` / `recv_agnocast_hz` in
+  jsonl). Preload the probe next to agnocast's heaphook:
+  `LD_PRELOAD=libagnocast_heaphook.so:<probe>`. Fully counted with Humble's
+  `ros-humble-agnocastlib`; Jazzy's deb no longer calls its publish and callback-delivery hooks,
+  so there only takes are counted, and agnocast publishers and callback subscriptions are left
+  out rather than reported at 0 Hz. agnocast's bridge manager (`agno_br_<pid>`, forked by every
+  agnocast process in the default bridge mode) writes a log of its own. See
+  [docs/DESIGN.md](docs/DESIGN.md#agnocast-its-own-tracepoints).
 - A background timer snapshots and resets the counts every `ROS_TOPIC_STATISTICS_PUBLISH_PERIOD`
   seconds and appends the rates to `ROS_TOPIC_STATS_OUTPUT_FILE`.
 
@@ -227,6 +244,8 @@ Schema rules, pinned by golden-byte unit tests:
 - `pub_loaned_hz` / `recv_loaned_hz` appear only when the window saw a middleware loan
   (`rcl_publish_loaned_message` / `rcl_take_loaned_message` succeeding). They are subsets of
   `pub_inter_hz` and of the receive total, never added to them.
+- `pub_agnocast_hz` / `recv_agnocast_hz` appear only when the window saw agnocast traffic. They
+  are subsets of `pub_inter_hz` / `recv_inter_hz`.
 - `topics`, `nodes` and `warns` are always present (empty arrays when empty), so `.warns[]`
   needs no null guards. Probe 0.7 adds `endpoints` (also always present in probe output, see
   [below](#per-node-per-endpoint-breakdown)); a record without it comes from an older probe.
@@ -280,7 +299,8 @@ EP /scan recv id=8 node=/local_costmap/local_costmap inter=20.000000 intra=0.000
 - `max_dt_ms` is this handle's own largest inter-arrival gap (with `ROS_TOPIC_STATS_JITTER=1`),
   so a second subscription that stopped receiving shows its own stall. The per-topic `JITTER`
   line keeps measuring the gap between any two messages on the topic in the process.
-  `loaned_hz` is this handle's loaned subset. Both are absent when not measured.
+  `loaned_hz` is this handle's loaned subset and `agnocast_hz` its agnocast subset. All are
+  absent when not measured.
 - jsonl only, with gap tracking on: a subscription also carries its own receive distributions,
   the per-subscription twins of the topic's `recv_*_dt_ms` / `recv_age_*` keys: `avg_dt_ms`,
   `min_dt_ms`, `stddev_dt_ms`, `dt_count` over its observed intervals, and `age_avg_ms`,
@@ -740,6 +760,13 @@ independent, holds either way.
 
 ## Used with
 
+- [autoware_carla_scenario](https://github.com/autowarefoundation/autoware_carla_scenario)
+  (Autoware Foundation): with `autoware.launcher.topic_rates`, both Autoware launchers preload
+  the probe into each stack they start, give each stack its own log directory, and write a
+  summary after the stack stops of what each process published and received and which topics
+  went quiet before the end
+  ([#2646](https://github.com/autowarefoundation/autoware_carla_scenario/pull/2646), docs in
+  [#2645](https://github.com/autowarefoundation/autoware_carla_scenario/pull/2645)).
 - [ros2_data_collection](https://github.com/Minipada/ros2_data_collection): the `TopicStatistics`
   measurement turns the `MetricsMessage`s `pulse_bridge` publishes on `/statistics` into records
   ([#564](https://github.com/Minipada/ros2_data_collection/pull/564)), with an e2e CI job that runs
