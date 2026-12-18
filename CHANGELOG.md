@@ -5,6 +5,42 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-19
+
+agnocast traffic is counted: fully with Humble's `agnocastlib` 2.3.4, takes only with Jazzy's. Nothing changes for processes without agnocast. pulse-top 0.9.0 reads the new fields and looks in `ROS_TOPIC_STATS_OUTPUT_DIR` for logs.
+
+### Added
+- **agnocast traffic is counted.** [agnocast](https://github.com/autowarefoundation/agnocast)
+  moves messages through shared memory and never reaches rcl, so its publishes and deliveries
+  were invisible. libagnocast.so has its own `ros_trace_agnocast_*` tracepoints, and the probe
+  now interposes them: publisher and subscription init, publish, delivery to a callback
+  subscription, and `TakeSubscription::take` (a re-take of the same message is not counted
+  again). agnocast messages count into the inter rates, so `TOPIC` / `RECV` and every existing
+  reader and rate spec cover agnocast topics, and the agnocast share is reported like loans: an
+  `AGNOCAST <topic> pub|recv hz=` line, `pub_agnocast_hz` / `recv_agnocast_hz` jsonl keys and
+  `agnocast_hz` per endpoint, absent when zero. pulse-top and pulse-check read them.
+  Fully counted with `ros-humble-agnocastlib` 2.3.4. `ros-jazzy-agnocastlib` 2.3.4 has no call to
+  its publish and callback-delivery hooks left in the library, so on Jazzy only
+  `TakeSubscription` takes are counted. An agnocast publisher or callback subscription is
+  reported only once its hook has fired in the process, so an unreachable hook never shows a
+  running topic at 0 Hz or trips a rate or node rule.
+- **`agnocast` workflow.** Checks whether the build farm's `ros-<distro>-agnocastlib` (Humble,
+  Jazzy) calls its publish and callback-delivery tracepoints through its PLT, which is what makes
+  them interposable from inside the library, pinned per distro, and records whether a hosted
+  runner can load the agnocast kernel module (it can).
+- **Tested together with CARET.** A `CARET` workflow preloads the probe and tier4's caret_trace
+  v0.7.3 into the same processes on Jazzy under a live LTTng session. With the probe first both
+  are complete; with `libcaret.so` first, as CARET's `setenv_caret.bash` leaves it, the probe
+  reports nothing. The README has the order to use.
+- **`examples/flood_compare/`: wire rate vs probe rates, per window.** A minimal rclcpp `/cmd_vel`
+  controller (single-threaded executor, QoS reliability and depth as parameters, a `work_us`
+  busy wait) in its own example package, not part of the ros2_pulse build. `run.sh` runs it under
+  the probe for the six reliable / best effort x depth 1, 10, 100 combos, 3 repeats of 60 s each,
+  on `rmw_fastrtps_cpp` pinned to UDPv4 so the traffic is on the wire, with 1 s jsonl windows.
+  `compare.py` (stdlib) lines a wire capture's CSV up with the probe's publish and callback rates
+  window by window, totals each run (partial windows included) and groups the repeats by combo.
+  A new CI workflow runs its tests and builds and runs the controller under the probe on Jazzy.
+
 ## [0.9.3] - 2026-11-30
 
 The probe can write its per-process logs to a directory of their own (`ROS_TOPIC_STATS_OUTPUT_DIR`), and Lyrical is CI-tested. Counting is unchanged.
